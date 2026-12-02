@@ -2,6 +2,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { NextResponse } from "next/server";
 import { getSupabase } from "@/lib/supabase";
 import { ouraSnapshot } from "@/lib/oura";
+import { garminMorning } from "@/lib/garmin";
 import { buildSystemPrompt } from "@/lib/prompt";
 
 export const maxDuration = 300;
@@ -184,9 +185,9 @@ Keep it tight - I'm reading this the night before.`;
   }
 
   // ---------------- MORNING: readiness check on today's plan ----------------
-  const oura = await ouraToday();
-  if (!oura) {
-    return NextResponse.json({ posted: false, reason: "no oura data this morning" });
+  const [oura, garmin] = await Promise.all([ouraToday(), garminMorning()]);
+  if (!oura && !garmin) {
+    return NextResponse.json({ posted: false, reason: "no oura or garmin data this morning" });
   }
 
   // Find last night's plan for today
@@ -213,7 +214,8 @@ Keep it tight - I'm reading this the night before.`;
   }
 
   const system = await buildSystemPrompt();
-  const user = `It is ${etWeekday(0)} morning, ${etDate(0)}. Fresh Oura: ${oura}.
+  const user = `It is ${etWeekday(0)} morning, ${etDate(0)}. ${oura ? `Fresh Oura: ${oura}.` : "(No Oura data this morning.)"}
+${garmin ? `Fresh Garmin (raw JSON, metric):\n${garmin}` : ""}
 ${planText ? `Last night's plan for today:\n---\n${planText.slice(0, 6000)}\n---` : "(No plan was published last night.)"}
 
 Start your reply with exactly "Morning readiness:" then, in at most 6 sentences: the readiness verdict, and either "plan stands" or the specific adjustment (volume cut, intensity swap to zone 2, or rest) per [RECOVERY]. ${planText ? "" : "Since there is no plan, state which rotation session is up today in one line."}`;

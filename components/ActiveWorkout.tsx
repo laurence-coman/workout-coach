@@ -222,7 +222,7 @@ export default function ActiveWorkout() {
           <div className="wt-log-row">
             <textarea
               className="wt-input"
-              rows={1}
+              rows={Math.min(6, Math.max(1, (entries[it.name] ?? "").split("\n").length))}
               placeholder="e.g. 8, 8, 7 @ 123 · felt strong"
               value={entries[it.name] ?? ""}
               onChange={(e) => {
@@ -232,14 +232,6 @@ export default function ActiveWorkout() {
                 // grow with the content instead of scrolling sideways
                 e.target.style.height = "auto";
                 e.target.style.height = `${Math.min(e.target.scrollHeight, 140)}px`;
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  const next = { ...done, [it.name]: true };
-                  setDone(next);
-                  update({ done: next });
-                }
               }}
             />
             <button

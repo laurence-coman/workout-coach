@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import { SOURCES, SOURCE_TAG_RE } from "@/components/sources";
 
-type Msg = { role: "user" | "assistant" | "tool"; content: string };
+type Msg = { role: "user" | "assistant" | "tool"; content: string; created_at?: string };
 type Session = { id: string; title: string | null; created_at: string };
 
 function toPlainText(md: string) {
@@ -49,29 +49,123 @@ export default function Chat() {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  // Coming back to a backgrounded tab: the coach may have finished while we
-  // were away - reload this conversation from the server.
   const loadingRef = useRef(false);
   const sessionRef = useRef<string | null>(null);
+  const awaitingRef = useRef<string | null>(null);
   loadingRef.current = loading;
   sessionRef.current = sessionId;
+
+  // Wait for a reply the server is still writing (or already saved) and show
+  // it when it lands. Used when the live stream is lost - backgrounded phone,
+  // dropped socket, switching tabs - because the server always finishes and
+  // saves the reply on its own. sentText = the message just sent, or null
+  // when resuming on a conversation whose last message is unanswered.
+  function awaitReply(sid: string, sentText: string | null) {
+    if (awaitingRef.current === sid) return;
+    awaitingRef.current = sid;
+    let done = false;
+    let attempt = 0;
+    const finish = (m?: Msg[], note?: string) => {
+      if (done) return;
+      done = true;
+      awaitingRef.current = null;
+      document.removeEventListener("visibilitychange", onBack);
+      if (sessionRef.current === sid) {
+        if (m) setMessages(note ? [...m, { role: "assistant", content: note }] : m);
+        else if (note) setMessages((cur) => [...cur, { role: "assistant", content: note }]);
+        setLoading(false);
+      }
+    };
+    const retry = () => {
+      if (done) return;
+      if (attempt < 72) setTimeout(check, 5000);
+      else finish(undefined, "Still no reply after several minutes. Send it again.");
+    };
+    const check = () => {
+      if (done) return;
+      if (sessionRef.current !== sid) {
+        // moved to another conversation; openSession resumes if he comes back
+        done = true;
+        awaitingRef.current = null;
+        document.removeEventListener("visibilitychange", onBack);
+        return;
+      }
+      attempt++;
+      fetch(`/api/messages?session_id=${sid}`, { cache: "no-store" })
+        .then((r) => r.json())
+        .then((m: Msg[]) => {
+          if (done) return;
+          if (!Array.isArray(m)) return retry();
+          let idx = -1;
+          for (let i = m.length - 1; i >= 0; i--) {
+            if (m[i].role === "user" && (sentText === null || m[i].content === sentText)) {
+              idx = i;
+              break;
+            }
+          }
+          if (idx >= 0 && m.slice(idx + 1).some((x) => x.role === "assistant")) {
+            return finish(m);
+          }
+          if (sentText !== null && idx < 0 && attempt >= 5) {
+            // The request itself never arrived - give him his text back.
+            setInput(sentText);
+            return finish(
+              m,
+              "That message never reached the coach - the connection dropped before it sent. It's back in the box below; send it again."
+            );
+          }
+          retry();
+        })
+        .catch(retry);
+    };
+    const onBack = () => {
+      if (document.visibilityState === "visible") check();
+    };
+    document.addEventListener("visibilitychange", onBack);
+    setTimeout(check, 2500);
+  }
+
+  // A conversation whose newest message is his, sent in the last few minutes,
+  // means the coach is still replying (or the reply landed while he was away).
+  function resumeIfUnanswered(sid: string, m: Msg[]) {
+    const last = m[m.length - 1];
+    if (!last || last.role !== "user" || !last.created_at) return;
+    const ageMs = Date.now() - new Date(last.created_at).getTime();
+    if (ageMs < 6 * 60 * 1000) {
+      setLoading(true);
+      awaitReply(sid, null);
+    }
+  }
+
+  // Coming back to a backgrounded tab: the coach may have finished while we
+  // were away - reload this conversation from the server.
   useEffect(() => {
     const onVisible = () => {
-      if (document.visibilityState === "visible" && !loadingRef.current && sessionRef.current) {
-        fetch(`/api/messages?session_id=${sessionRef.current}`)
+      const sid = sessionRef.current;
+      if (document.visibilityState === "visible" && !loadingRef.current && sid) {
+        fetch(`/api/messages?session_id=${sid}`, { cache: "no-store" })
           .then((r) => r.json())
-          .then((m) => Array.isArray(m) && setMessages(m));
+          .then((m) => {
+            if (!Array.isArray(m) || sessionRef.current !== sid || loadingRef.current) return;
+            setMessages(m);
+            resumeIfUnanswered(sid, m);
+          });
       }
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   async function openSession(id: string) {
     setSessionId(id);
+    sessionRef.current = id;
     setHistoryOpen(false);
-    const m = await fetch(`/api/messages?session_id=${id}`).then((r) => r.json());
-    setMessages(Array.isArray(m) ? m : []);
+    setLoading(false);
+    const m = await fetch(`/api/messages?session_id=${id}`, { cache: "no-store" }).then((r) => r.json());
+    const list: Msg[] = Array.isArray(m) ? m : [];
+    setMessages(list);
+    resumeIfUnanswered(id, list);
   }
 
   async function newChat() {
@@ -129,24 +223,29 @@ export default function Chat() {
   async function send() {
     const text = input.trim();
     if (!text || loading || !sessionId) return;
+    const sid = sessionId;
     setInput("");
     setMessages((m) => [...m, { role: "user", content: text }]);
     setLoading(true);
+    let handedOff = false;
+    let httpError: string | null = null;
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text, session_id: sessionId }),
+        body: JSON.stringify({ message: text, session_id: sid }),
       });
       if (!res.ok || !res.body) {
         const data = await res.json().catch(() => ({}));
-        throw new Error(data.error || "Request failed");
+        httpError = data.error || `Request failed (${res.status})`;
+        throw new Error(httpError ?? "Request failed");
       }
       // Start an empty assistant bubble and stream into it
       setMessages((m) => [...m, { role: "assistant", content: "" }]);
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
+      let sawEnd = false;
       const append = (delta: string) =>
         setMessages((m) => {
           const copy = [...m];
@@ -156,8 +255,22 @@ export default function Chat() {
           }
           return copy;
         });
+      // The server sends a heartbeat every 8s. 25s of silence means the
+      // socket is dead (a phone coming back from the background often leaves
+      // a read hanging forever instead of failing).
+      const STALL_MS = 25000;
       for (;;) {
-        const { done, value } = await reader.read();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const stalled = new Promise<"stalled">((resolve) => {
+          timer = setTimeout(() => resolve("stalled"), STALL_MS);
+        });
+        const r = await Promise.race([reader.read(), stalled]);
+        if (timer) clearTimeout(timer);
+        if (r === "stalled") {
+          reader.cancel().catch(() => {});
+          throw new Error("stalled");
+        }
+        const { done, value } = r;
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
@@ -171,6 +284,7 @@ export default function Chat() {
             continue;
           }
           if (evt.t === "d" && evt.v) append(evt.v);
+          else if (evt.t === "end") sawEnd = true;
           else if (evt.t === "tool" && evt.v) {
             // tool tick, then a fresh bubble for the follow-up text
             setMessages((m) => {
@@ -183,9 +297,15 @@ export default function Chat() {
                 { role: "assistant", content: "" },
               ];
             });
-          } else if (evt.t === "err" && evt.v) append(`\n\nSomething went wrong: ${evt.v}`);
+          } else if (evt.t === "err" && evt.v) {
+            sawEnd = true;
+            append(`\n\nSomething went wrong: ${evt.v}`);
+          }
         }
       }
+      // A stream that closes without the end marker was cut off mid-reply:
+      // what is on screen is partial. The full reply is coming from the server.
+      if (!sawEnd) throw new Error("truncated");
       // Stream finished: if nothing arrived, say so instead of vanishing.
       setMessages((m) => {
         const last = m[m.length - 1];
@@ -207,38 +327,22 @@ export default function Chat() {
         .then((r) => r.json())
         .then((s) => Array.isArray(s) && setSessions(s));
     } catch {
-      // Stream died (likely backgrounded tab) - the server keeps generating
-      // and saves the reply. Poll the conversation until it lands.
-      setMessages((m) => [
-        ...m.filter((x, i) => !(i === m.length - 1 && x.role === "assistant" && !x.content)),
-        { role: "tool", content: "✓ Connection dropped - recovering your coach's reply…" },
-      ]);
-      const sid = sessionId;
-      // Server generation now outlives the connection (waitUntil), so poll
-      // for up to ~3 minutes and retry immediately when the app foregrounds.
-      let recovered = false;
-      const recover = (attempt: number) => {
-        if (recovered) return;
-        fetch(`/api/messages?session_id=${sid}`)
-          .then((r) => r.json())
-          .then((m) => {
-            if (Array.isArray(m) && m.length && m[m.length - 1].role === "assistant") {
-              recovered = true;
-              document.removeEventListener("visibilitychange", onBack);
-              setMessages(m);
-            } else if (attempt < 36) {
-              setTimeout(() => recover(attempt + 1), 5000);
-            }
-          })
-          .catch(() => attempt < 36 && setTimeout(() => recover(attempt + 1), 5000));
-      };
-      const onBack = () => {
-        if (document.visibilityState === "visible") recover(1);
-      };
-      document.addEventListener("visibilitychange", onBack);
-      setTimeout(() => recover(1), 3000);
+      if (httpError) {
+        // The server answered with an error straight away - nothing to wait for.
+        const msg = httpError;
+        setMessages((m) => [...m, { role: "assistant", content: `Something went wrong: ${msg}` }]);
+      } else {
+        // Stream lost (backgrounded phone, dropped socket, cut-off reply).
+        // The server keeps generating and saves the reply - wait for it.
+        setMessages((m) => [
+          ...m.filter((x, i) => !(i === m.length - 1 && x.role === "assistant" && !x.content)),
+          { role: "tool", content: "✓ Connection dropped - picking up your coach's reply…" },
+        ]);
+        handedOff = true;
+        awaitReply(sid, text);
+      }
     } finally {
-      setLoading(false);
+      if (!handedOff) setLoading(false);
     }
   }
 

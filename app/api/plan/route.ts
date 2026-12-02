@@ -89,6 +89,13 @@ async function buildLastResults(
     }
   }
 
+  // "Last:" exists to show what he actually lifted. Drop entries that carry
+  // no numbers or record a skip ("skipped", "not done", "n/a") so the line
+  // falls back to the most recent session with real sets.
+  const SKIP_RE = /^\s*\(?\s*(skip|skipped|not done|not logged|did ?n[o']?t|dropped|n\/?a|none|dnf|cut)\b/i;
+  const usable = candidates.filter((c) => /\d/.test(c.text) && !SKIP_RE.test(c.text));
+  candidates.length = 0;
+  candidates.push(...usable);
   candidates.sort((a, b) => (a.date < b.date ? 1 : -1));
 
   const out: Record<string, string> = {};

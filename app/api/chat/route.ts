@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { getSupabase } from "@/lib/supabase";
 import { waitUntil } from "@vercel/functions";
 import { ouraSnapshot, describeSnapshot } from "@/lib/oura";
+import { describeGarmin, GARMIN_DATASETS, type GarminDataset } from "@/lib/garmin";
 import { buildSystemBlocks } from "@/lib/prompt";
 
 export const maxDuration = 300;
@@ -140,6 +141,21 @@ const tools: Anthropic.Tool[] = [
     input_schema: { type: "object", properties: {} },
   },
   {
+    name: "get_garmin",
+    description:
+      "Read his Garmin Connect data live (official Personal API, read-only). Datasets: sleep (stages, score), hrv (nightly HRV + baseline status), body_battery, daily_summary (resting HR, steps, stress, intensity minutes), stress, heart_rate_zones, weight, activities (recent list with ids), activity (one activity's full detail by activity_id), activity_workouts (sets, reps and weights recorded on the watch for a strength activity). Use it for recovery questions, to fill in sets he logged on the watch, and to check what he actually did. Dates are YYYY-MM-DD; omit them for today. Never quote Garmin numbers from memory.",
+    input_schema: {
+      type: "object",
+      properties: {
+        dataset: { type: "string", enum: [...GARMIN_DATASETS] },
+        start_date: { type: "string", description: "YYYY-MM-DD, optional" },
+        end_date: { type: "string", description: "YYYY-MM-DD, optional" },
+        activity_id: { type: "string", description: "Required for activity and activity_workouts" },
+      },
+      required: ["dataset"],
+    },
+  },
+  {
     name: "manage_guardrail",
     description:
       "Add or deactivate a hard training rule. Only use when the user explicitly asks.",
@@ -270,6 +286,14 @@ async function runTool(name: string, input: Record<string, unknown>) {
     return error ? `Error: ${error.message}` : "Guardrail deactivated.";
   }
 
+  if (name === "get_garmin") {
+    return describeGarmin(input.dataset as GarminDataset, {
+      start: input.start_date as string | undefined,
+      end: input.end_date as string | undefined,
+      activityId: input.activity_id as string | undefined,
+    });
+  }
+
   if (name === "get_readiness") {
     return describeSnapshot(await ouraSnapshot());
   }
@@ -286,6 +310,7 @@ const TOOL_LABELS: Record<string, string> = {
   manage_goal: "Updated goals",
   manage_guardrail: "Updated guardrails",
   get_readiness: "Checked Oura",
+  get_garmin: "Checked Garmin",
 };
 
 export async function POST(req: Request) {
@@ -363,6 +388,9 @@ export async function POST(req: Request) {
           /* client gone; keep generating and persist at the end */
         }
       };
+      // Heartbeat every 8s: silence longer than that means the socket died,
+      // not that the coach is still thinking.
+      const heartbeat = setInterval(() => push({ t: "hb" }), 8000);
       const savedParts: string[] = [];
       try {
         // Agentic loop: keep going while Claude wants to use tools
@@ -426,9 +454,23 @@ export async function POST(req: Request) {
             .insert({ role: "assistant", content: finalText, session_id });
         }
         push({ t: "end" });
-        settle();
       } catch (err) {
-        push({ t: "err", v: err instanceof Error ? err.message : String(err) });
+        const msg = err instanceof Error ? err.message : String(err);
+        push({ t: "err", v: msg });
+        // Persist the failure too, so a client that left and came back
+        // sees what happened instead of waiting forever.
+        try {
+          const partial = savedParts.join("\n\n").trim();
+          await supabase.from("messages").insert({
+            role: "assistant",
+            content: `${partial ? partial + "\n\n" : ""}Something went wrong generating that reply (${msg.slice(0, 160)}). Send it again.`,
+            session_id,
+          });
+        } catch {
+          /* nothing more to do */
+        }
+      } finally {
+        clearInterval(heartbeat);
         settle();
       }
       try {

@@ -11,7 +11,7 @@ export async function GET(req: Request) {
   const supabase = getSupabase();
   const { data, error } = await supabase
     .from("messages")
-    .select("role,content")
+    .select("role,content,created_at")
     .eq("session_id", sessionId)
     .order("created_at", { ascending: true })
     .limit(500);
