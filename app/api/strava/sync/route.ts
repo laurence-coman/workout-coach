@@ -195,7 +195,20 @@ export async function POST(req: Request) {
     .select("strava_id")
     .not("strava_id", "is", null);
   const known = new Set((existing ?? []).map((r) => r.strava_id));
-  const fresh = activities.filter((a) => !known.has(a.id));
+  // Activities the Garmin job already added on its own (Strava was late):
+  // same day, same type, about the same length means the same session.
+  const { data: garminRows } = await supabase
+    .from("workouts")
+    .select("date,type,duration_min")
+    .eq("source", "garmin");
+  const fromGarmin = (a: StravaActivity) =>
+    (garminRows ?? []).some(
+      (g) =>
+        g.date === a.start_date_local.slice(0, 10) &&
+        g.type === mapType(a.sport_type || a.type) &&
+        Math.abs(Number(g.duration_min ?? 0) - Math.round(a.moving_time / 60)) <= 8
+    );
+  const fresh = activities.filter((a) => !known.has(a.id) && !fromGarmin(a));
 
   const rows = [];
   for (const a of fresh) {

@@ -126,6 +126,8 @@ export async function GET(req: Request) {
     // Fold in the day's chat, then refresh the training log.
     await fetch(`https://${host}/api/consolidate`, { cache: "no-store" }).catch(() => null);
     await fetch(`https://${host}/api/strava/sync`, { method: "POST", cache: "no-store" }).catch(() => null);
+    // Then attach Garmin's load numbers to the entries Strava just delivered.
+    await fetch(`https://${host}/api/garmin/sync`, { method: "POST", cache: "no-store" }).catch(() => null);
 
     const reviewNight = etWeekday(1) === "Mon" || url.searchParams.get("review") === "1";
     const title = reviewNight
