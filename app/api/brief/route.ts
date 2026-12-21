@@ -126,17 +126,29 @@ export async function GET(req: Request) {
   // ---------------- EVENING: tomorrow's plan ----------------
   if (phase === "evening") {
     // Fold in the day's chat, then refresh the training log.
-    // Consolidation is its own function and finishes by itself; wait at most
-    // 90s for it so a slow night cannot eat the time the plan needs.
-    const cap = (p: Promise<unknown>, ms: number) =>
-      Promise.race([p.catch(() => null), new Promise((r) => setTimeout(r, ms))]);
-    const consolidating = fetch(`https://${host}/api/consolidate`, { cache: "no-store" });
-    waitUntil(consolidating.catch(() => null));
-    await cap(consolidating, 90_000);
-    await cap(fetch(`https://${host}/api/strava/sync`, { method: "POST", cache: "no-store" }), 55_000);
-    // Then attach Garmin's load numbers. 21 days back: the watch sometimes
-    // uploads sessions more than a week late.
-    await cap(fetch(`https://${host}/api/garmin/sync?days=21`, { method: "POST", cache: "no-store" }), 40_000);
+    // Two steps, each with its own 5-minute limit. Step 1 (the cron call)
+    // refreshes memory and the training log, then starts step 2, which only
+    // writes the plan. Sharing one clock made the weekly review time out.
+    if (url.searchParams.get("step") !== "write") {
+      // Consolidation is its own function and finishes by itself; wait at most
+      // 90s for it so a slow night cannot eat the time the plan needs.
+      const cap = (p: Promise<unknown>, ms: number) =>
+        Promise.race([p.catch(() => null), new Promise((r) => setTimeout(r, ms))]);
+      const consolidating = fetch(`https://${host}/api/consolidate`, { cache: "no-store" });
+      waitUntil(consolidating.catch(() => null));
+      await cap(consolidating, 90_000);
+      await cap(fetch(`https://${host}/api/strava/sync`, { method: "POST", cache: "no-store" }), 55_000);
+      // Then attach Garmin's load numbers. 21 days back: the watch sometimes
+      // uploads sessions more than a week late.
+      await cap(fetch(`https://${host}/api/garmin/sync?days=21`, { method: "POST", cache: "no-store" }), 40_000);
+      const next = `https://${host}/api/brief?phase=evening&step=write${
+        url.searchParams.get("review") === "1" ? "&review=1" : ""
+      }`;
+      const kicked = fetch(next, { cache: "no-store" }).catch(() => null);
+      waitUntil(Promise.race([kicked, new Promise((r) => setTimeout(r, 5000))]));
+      await new Promise((r) => setTimeout(r, 1500));
+      return NextResponse.json({ started: true, phase, step: "prep" });
+    }
 
     const reviewNight = etWeekday(1) === "Mon" || url.searchParams.get("review") === "1";
     const title = reviewNight
@@ -185,7 +197,7 @@ Keep it tight - I'm reading this the night before.`;
     // Sunday: the model spent its whole output allowance thinking. Medium
     // effort with a larger allowance, and one cheaper retry if still empty.
     const startedAt = Date.now();
-    let text = await generate(system, user, "medium", reviewNight ? 28000 : 16000);
+    let text = await generate(system, user, "medium", reviewNight ? 20000 : 16000);
     if (!text && Date.now() - startedAt < 120_000) {
       text = await generate(system, user, "low", 16000);
     }
