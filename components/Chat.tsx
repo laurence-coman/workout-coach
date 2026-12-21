@@ -205,6 +205,47 @@ export default function Chat() {
     }
   }
 
+  // The 6am job often runs before the ring has synced. Opening the app in
+  // the morning retries the readiness check (the server posts at most once).
+  useEffect(() => {
+    const tryMorning = () => {
+      const now = new Date();
+      const h = now.getHours();
+      if (document.visibilityState !== "visible" || h < 4 || h >= 14) return;
+      const day = now.toLocaleDateString("en-CA");
+      try {
+        if (localStorage.getItem("morningPosted") === day) return;
+        const last = Number(localStorage.getItem("morningTriedAt") ?? 0);
+        if (Date.now() - last < 10 * 60 * 1000) return;
+        localStorage.setItem("morningTriedAt", String(Date.now()));
+      } catch {}
+      fetch("/api/brief?phase=morning", { cache: "no-store" })
+        .then((r) => r.json())
+        .then((j) => {
+          if (j?.posted || j?.reason === "already posted") {
+            try {
+              localStorage.setItem("morningPosted", day);
+            } catch {}
+          }
+          if (j?.posted) {
+            fetch("/api/sessions")
+              .then((r) => r.json())
+              .then((s) => Array.isArray(s) && setSessions(s));
+            const sid = sessionRef.current;
+            if (sid && j.session === sid && !loadingRef.current) {
+              fetch(`/api/messages?session_id=${sid}`, { cache: "no-store" })
+                .then((r) => r.json())
+                .then((m) => Array.isArray(m) && setMessages(m));
+            }
+          }
+        })
+        .catch(() => {});
+    };
+    tryMorning();
+    document.addEventListener("visibilitychange", tryMorning);
+    return () => document.removeEventListener("visibilitychange", tryMorning);
+  }, []);
+
   useEffect(() => {
     (async () => {
       const s = await fetch("/api/sessions").then((r) => r.json());

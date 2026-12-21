@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { getSupabase } from "@/lib/supabase";
 import { ouraSnapshot } from "@/lib/oura";
 import { garminMorning } from "@/lib/garmin";
+import { waitUntil } from "@vercel/functions";
 import { buildSystemPrompt } from "@/lib/prompt";
 
 export const maxDuration = 300;
@@ -89,15 +90,16 @@ function anthro() {
   return new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 }
 
-async function generate(system: string, user: string, effort: string) {
-  const response = await anthro().messages.create({
+async function generate(system: string, user: string, effort: string, maxTokens = 16000) {
+  const stream = anthro().messages.stream({
     model: "claude-opus-5-5",
-    max_tokens: 16000,
+    max_tokens: maxTokens,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     ...({ thinking: { type: "adaptive" }, output_config: { effort } } as any),
     system,
     messages: [{ role: "user", content: user }],
   });
+  const response = await stream.finalMessage();
   return response.content
     .filter((b): b is Anthropic.TextBlock => b.type === "text")
     .map((b) => b.text)
@@ -124,10 +126,17 @@ export async function GET(req: Request) {
   // ---------------- EVENING: tomorrow's plan ----------------
   if (phase === "evening") {
     // Fold in the day's chat, then refresh the training log.
-    await fetch(`https://${host}/api/consolidate`, { cache: "no-store" }).catch(() => null);
-    await fetch(`https://${host}/api/strava/sync`, { method: "POST", cache: "no-store" }).catch(() => null);
-    // Then attach Garmin's load numbers to the entries Strava just delivered.
-    await fetch(`https://${host}/api/garmin/sync`, { method: "POST", cache: "no-store" }).catch(() => null);
+    // Consolidation is its own function and finishes by itself; wait at most
+    // 90s for it so a slow night cannot eat the time the plan needs.
+    const cap = (p: Promise<unknown>, ms: number) =>
+      Promise.race([p.catch(() => null), new Promise((r) => setTimeout(r, ms))]);
+    const consolidating = fetch(`https://${host}/api/consolidate`, { cache: "no-store" });
+    waitUntil(consolidating.catch(() => null));
+    await cap(consolidating, 90_000);
+    await cap(fetch(`https://${host}/api/strava/sync`, { method: "POST", cache: "no-store" }), 55_000);
+    // Then attach Garmin's load numbers. 21 days back: the watch sometimes
+    // uploads sessions more than a week late.
+    await cap(fetch(`https://${host}/api/garmin/sync?days=21`, { method: "POST", cache: "no-store" }), 40_000);
 
     const reviewNight = etWeekday(1) === "Mon" || url.searchParams.get("review") === "1";
     const title = reviewNight
@@ -172,7 +181,14 @@ Include:
 4. A contingency option.
 Keep it tight - I'm reading this the night before.`;
 
-    const text = await generate(system, user, reviewNight ? "high" : "medium");
+    // The weekly review used to run at high effort and came back empty every
+    // Sunday: the model spent its whole output allowance thinking. Medium
+    // effort with a larger allowance, and one cheaper retry if still empty.
+    const startedAt = Date.now();
+    let text = await generate(system, user, "medium", reviewNight ? 28000 : 16000);
+    if (!text && Date.now() - startedAt < 120_000) {
+      text = await generate(system, user, "low", 16000);
+    }
     if (!text) return NextResponse.json({ created: false, reason: "empty response" });
 
     const { data: session, error } = await supabase
@@ -188,8 +204,10 @@ Keep it tight - I'm reading this the night before.`;
 
   // ---------------- MORNING: readiness check on today's plan ----------------
   const [oura, garmin] = await Promise.all([ouraToday(), garminMorning()]);
-  if (!oura && !garmin) {
-    return NextResponse.json({ posted: false, reason: "no oura or garmin data this morning" });
+  // No Oura score yet means the ring has not synced. Post nothing, so the
+  // check can run again once it has (the app retries when he opens it).
+  if (!oura) {
+    return NextResponse.json({ posted: false, reason: "no oura score yet this morning" });
   }
 
   // Find last night's plan for today
@@ -197,6 +215,12 @@ Keep it tight - I'm reading this the night before.`;
     `Tomorrow · ${etWeekday(0)} ${fmtShort(0)}`,
     `Weekly review · week of ${fmtShort(0)}`,
   ];
+  // A stand-alone readiness session from an earlier run today also counts.
+  const { data: standalone } = await supabase
+    .from("sessions").select("id").eq("title", `Morning readiness · ${fmtShort(0)}`).limit(1);
+  if (standalone && standalone.length > 0) {
+    return NextResponse.json({ posted: false, reason: "already posted" });
+  }
   const { data: sess } = await supabase
     .from("sessions").select("id,title").in("title", candidates).limit(1);
   const planSession = sess?.[0] ?? null;

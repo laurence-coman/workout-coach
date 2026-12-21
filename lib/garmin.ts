@@ -205,8 +205,11 @@ export async function garminMorning(): Promise<string | null> {
       if (c !== undefined) parts.push(`${label}: ${JSON.stringify(c).slice(0, cap)}`);
     }
   };
-  add("sleep last night", sleep, 1800);
+  // The sleep endpoint answers with an all-empty record when the watch was
+  // not worn; that is not data.
+  const sleepData = sleep.data as { sleepTimeSeconds?: number | null } | null;
+  if (sleepData?.sleepTimeSeconds) add("sleep last night", sleep, 1800);
   add("HRV last 7 days", hrv, 1200);
-  add("body battery today", bb, 700);
+  if (parts.length) add("body battery today", bb, 700);
   return parts.length ? parts.join("\n") : null;
 }
